@@ -437,4 +437,6 @@ if (currentToken()) {
     showAuth("login");
 }
 
-window.setInterval(loadDashboard, 10000);
+window.setInterval(() => {
+    if (currentToken()) loadDashboard();
+}, 10000);

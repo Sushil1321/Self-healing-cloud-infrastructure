@@ -141,7 +141,9 @@ Resources:
           Fn::Sub: |
             #!/bin/bash
             set -euo pipefail
-            dnf install -y docker git curl
+            # Amazon Linux 2023 includes curl-minimal, which conflicts with curl.
+            # Keep the existing curl implementation and install only missing tools.
+            dnf install -y docker git
             systemctl enable --now docker
             git clone --depth 1 --branch main https://github.com/Sushil1321/Self-healing-cloud-infrastructure.git /opt/self-healing-infrastructure
 
