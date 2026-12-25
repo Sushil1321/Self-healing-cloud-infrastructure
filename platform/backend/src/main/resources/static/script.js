@@ -1,465 +1,440 @@
-
-const API_URL = "http://localhost:8080/api/recovery-events";
-const HEALTH_URL = "http://localhost:8080/api/application-status";
-const SIMULATION_URL = "http://localhost:8080/api/simulate-failure";
+const API_BASE = "/api";
+const TOKEN_KEY = "selfHealingToken";
+const TOKEN_EXPIRY_KEY = "selfHealingTokenExpiry";
+const USER_KEY = "selfHealingUser";
 
 let dashboardLoading = false;
-let simulationRunning = false;
+let deployments = [];
+let recoveryEvents = [];
 
-// Display dashboard messages.
-function showAlert(message, type) {
-    const alertBox = document.getElementById("connectionAlert");
-
-    if (!alertBox) return;
-
-    alertBox.className = "alert alert-" + type;
-    alertBox.textContent = message;
+function currentToken() {
+    const token = localStorage.getItem(TOKEN_KEY);
+    const expiry = Number(localStorage.getItem(TOKEN_EXPIRY_KEY) || 0);
+    if (!token || !expiry || Date.now() >= expiry) {
+        clearSession();
+        return null;
+    }
+    return token;
 }
 
-// Convert event timestamps safely.
-function getEventTime(event) {
-    const timestamp = new Date(event.eventTime).getTime();
-
-    return Number.isFinite(timestamp) ? timestamp : null;
+function clearSession() {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_EXPIRY_KEY);
+    localStorage.removeItem(USER_KEY);
 }
 
-// Sort events chronologically.
-function sortEvents(events) {
-    return [...events].sort((a, b) => {
-        const timeA = getEventTime(a);
-        const timeB = getEventTime(b);
+function setAlert(elementId, message, type, visible = true) {
+    const element = document.getElementById(elementId);
+    element.textContent = message;
+    element.className = `alert alert-${type}`;
+    element.hidden = !visible;
+}
 
-        if (timeA === null && timeB === null) {
-            return Number(a.id) - Number(b.id);
+async function apiRequest(path, options = {}, authenticated = true) {
+    const headers = new Headers(options.headers || {});
+    if (options.body && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
+    }
+    if (authenticated) {
+        const token = currentToken();
+        if (!token) {
+            showAuth("login");
+            throw new Error("Your session expired. Please sign in again.");
         }
+        headers.set("Authorization", `Bearer ${token}`);
+    }
 
-        if (timeA === null) return 1;
-        if (timeB === null) return -1;
+    const response = await fetch(`${API_BASE}${path}`, {
+        ...options,
+        headers,
+        cache: "no-store"
+    });
 
+    const contentType = response.headers.get("content-type") || "";
+    let result = null;
+    if (contentType.includes("application/json")) {
+        result = await response.json();
+    } else {
+        result = await response.text();
+    }
+
+    if (!response.ok) {
+        if (response.status === 401 && authenticated) {
+            clearSession();
+            showAuth("login");
+        }
+        const detail = result && typeof result === "object"
+            ? result.detail || result.message || result.title
+            : result;
+        throw new Error(detail || `Request failed (${response.status}).`);
+    }
+
+    return result;
+}
+
+function showAuth(mode, message = "", type = "info") {
+    const isRegister = mode === "register";
+    document.getElementById("authView").hidden = false;
+    document.getElementById("dashboardView").hidden = true;
+    document.getElementById("accountBar").hidden = true;
+    document.getElementById("loginForm").hidden = isRegister;
+    document.getElementById("registerForm").hidden = !isRegister;
+    document.getElementById("authTitle").textContent = isRegister ? "Create account" : "Sign in";
+    document.getElementById("authSwitchText").textContent = isRegister ? "Already have an account?" : "New here?";
+    document.getElementById("authSwitchButton").textContent = isRegister ? "Sign in" : "Create an account";
+    setAlert("authAlert", message, type, Boolean(message));
+}
+
+function showDashboard() {
+    document.getElementById("authView").hidden = true;
+    document.getElementById("dashboardView").hidden = false;
+    document.getElementById("accountBar").hidden = false;
+    const user = JSON.parse(localStorage.getItem(USER_KEY) || "{}");
+    document.getElementById("signedInUser").textContent = user.name || user.email || "Signed in";
+}
+
+function getEventTime(event) {
+    const time = new Date(event.eventTime).getTime();
+    return Number.isFinite(time) ? time : null;
+}
+
+function calculateRecoveryStats(events) {
+    const chronological = [...events].sort((a, b) => {
+        const timeA = getEventTime(a) ?? 0;
+        const timeB = getEventTime(b) ?? 0;
         return timeA - timeB || Number(a.id) - Number(b.id);
     });
-}
+    const failures = chronological.filter(event => event.eventType === "FAILURE");
+    const recoveries = chronological.filter(event => event.eventType === "RECOVERY");
+    const pending = new Map();
+    const durations = [];
 
-// Calculate failure and recovery statistics.
-function calculateRecoveryStats(events) {
-
-    const sortedEvents = sortEvents(events);
-
-    const failures = sortedEvents.filter(
-        event => event.eventType === "FAILURE"
-    );
-
-    const recoveries = sortedEvents.filter(
-        event => event.eventType === "RECOVERY"
-    );
-
-    // Keep unmatched failures separately for each container.
-    const pendingFailures = new Map();
-
-    const recoveryPairs = [];
-
-    for (const event of sortedEvents) {
-
-        const container = event.containerName || "unknown";
-
-        if (!pendingFailures.has(container)) {
-            pendingFailures.set(container, []);
-        }
-
-        const containerFailures = pendingFailures.get(container);
-
+    for (const event of chronological) {
+        const key = event.deploymentId || event.containerName || "unknown";
+        if (!pending.has(key)) pending.set(key, []);
+        const failuresForApp = pending.get(key);
         if (event.eventType === "FAILURE") {
-
-            const failureTime = getEventTime(event);
-
-            if (failureTime !== null) {
-                containerFailures.push(event);
-            }
-
-        } else if (event.eventType === "RECOVERY") {
-
-            const recoveryTime = getEventTime(event);
-
-            if (recoveryTime === null) continue;
-
-            if (containerFailures.length > 0) {
-
-                // Match recovery with the latest preceding failure.
-                const failure = containerFailures.pop();
-
-                const failureTime = getEventTime(failure);
-
-                const durationSeconds =
-                    (recoveryTime - failureTime) / 1000;
-
-                if (
-                    Number.isFinite(durationSeconds) &&
-                    durationSeconds >= 0
-                ) {
-                    recoveryPairs.push({
-                        failure,
-                        recovery: event,
-                        durationSeconds,
-                        recoveryTime
-                    });
-                }
-
-                // Clear older repeated failures from the same incident.
-                // They must not be paired with a future recovery.
-                containerFailures.length = 0;
-            }
+            failuresForApp.push(event);
+        } else if (event.eventType === "RECOVERY" && failuresForApp.length > 0) {
+            const failure = failuresForApp.pop();
+            const start = getEventTime(failure);
+            const end = getEventTime(event);
+            if (start !== null && end !== null && end >= start) durations.push((end - start) / 1000);
+            failuresForApp.length = 0;
         }
     }
 
-    // Calculate average from valid recovery pairs.
-    const totalRecoverySeconds = recoveryPairs.reduce(
-        (total, pair) => total + pair.durationSeconds,
-        0
-    );
-
-    const averageSeconds = recoveryPairs.length > 0
-        ? totalRecoverySeconds / recoveryPairs.length
-        : null;
-
-    // Find the most recent successful recovery pair.
-    recoveryPairs.sort(
-        (a, b) => a.recoveryTime - b.recoveryTime
-    );
-
-    const latestPair = recoveryPairs.length > 0
-        ? recoveryPairs[recoveryPairs.length - 1]
-        : null;
-
-    const lastRecoverySeconds = latestPair
-        ? latestPair.durationSeconds
-        : null;
-
-    // Recovery success rate based on recorded event counts.
-    const successRate = failures.length > 0
-        ? (recoveries.length / failures.length) * 100
-        : null;
-
     return {
-        failureCount: failures.length,
-        recoveryCount: recoveries.length,
-        averageSeconds,
-        lastRecoverySeconds,
-        successRate,
-        matchedRecoveryCount: recoveryPairs.length
+        failures: failures.length,
+        recoveries: recoveries.length,
+        successRate: failures.length ? (recoveries.length / failures.length) * 100 : null,
+        averageSeconds: durations.length
+            ? durations.reduce((sum, value) => sum + value, 0) / durations.length
+            : null
     };
 }
 
-// Format seconds into readable duration.
-function formatDuration(seconds) {
-
-    if (seconds === null || !Number.isFinite(seconds)) {
-        return "N/A";
-    }
-
-    let remaining = Math.round(seconds);
-
-    const days = Math.floor(remaining / 86400);
-    remaining %= 86400;
-
-    const hours = Math.floor(remaining / 3600);
-    remaining %= 3600;
-
-    const minutes = Math.floor(remaining / 60);
-    const secs = remaining % 60;
-
-    const parts = [];
-
-    if (days > 0) parts.push(days + " day");
-    if (hours > 0) parts.push(hours + " hr");
-    if (minutes > 0) parts.push(minutes + " min");
-
-    if (secs > 0 || parts.length === 0) {
-        parts.push(secs + " sec");
-    }
-
-    return parts.join(" ");
+function setStats() {
+    const stats = calculateRecoveryStats(recoveryEvents);
+    const running = deployments.filter(item => item.status === "RUNNING").length;
+    document.getElementById("deploymentCount").textContent = deployments.length;
+    document.getElementById("runningCount").textContent = `${running} / ${deployments.length}`;
+    document.getElementById("recoverySuccessRate").textContent = stats.successRate === null
+        ? "N/A"
+        : `${stats.successRate.toFixed(1)}%`;
 }
 
-// Display statistics cards.
-function displayRecoveryStats(stats) {
-
-    document.getElementById("averageRecoveryTime").textContent =
-        formatDuration(stats.averageSeconds);
-
-    document.getElementById("lastRecoveryTime").textContent =
-        formatDuration(stats.lastRecoverySeconds);
-
-    document.getElementById("recoverySuccessRate").textContent =
-        stats.successRate === null
-            ? "N/A"
-            : stats.successRate.toFixed(1) + "%";
+function makeButton(label, action, deploymentId, className) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = className;
+    button.textContent = label;
+    button.dataset.action = action;
+    button.dataset.id = deploymentId;
+    return button;
 }
 
-// Display recovery history table.
-function displayEvents(events) {
-
-    const table = document.getElementById("eventTable");
-
+function renderDeployments() {
+    const table = document.getElementById("deploymentTable");
     table.replaceChildren();
 
-    if (!events.length) {
-
+    if (!deployments.length) {
         const row = document.createElement("tr");
         const cell = document.createElement("td");
-
         cell.colSpan = 5;
-        cell.className = "text-center py-4";
-        cell.textContent = "No recovery events recorded yet.";
-
+        cell.className = "text-center py-4 text-secondary";
+        cell.textContent = "No deployments yet. Use the form above to deploy a repository.";
         row.appendChild(cell);
         table.appendChild(row);
-
         return;
     }
 
-    [...events]
-        .sort((a, b) => {
-            const timeA = getEventTime(a);
-            const timeB = getEventTime(b);
+    for (const deployment of deployments) {
+        const row = document.createElement("tr");
+        const nameCell = document.createElement("td");
+        nameCell.className = "fw-semibold";
+        nameCell.textContent = deployment.name;
 
-            if (timeA === null && timeB === null) {
-                return Number(b.id) - Number(a.id);
-            }
+        const statusCell = document.createElement("td");
+        const status = document.createElement("span");
+        status.className = `status-pill status-${String(deployment.status).toLowerCase()}`;
+        status.textContent = deployment.status;
+        statusCell.appendChild(status);
 
-            if (timeA === null) return 1;
-            if (timeB === null) return -1;
+        const addressCell = document.createElement("td");
+        if (deployment.status === "RUNNING") {
+            const link = document.createElement("a");
+            link.href = deployment.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = deployment.url;
+            addressCell.appendChild(link);
+        } else {
+            addressCell.textContent = deployment.url;
+        }
 
-            return timeB - timeA || Number(b.id) - Number(a.id);
-        })
-        .forEach(event => {
+        const repositoryCell = document.createElement("td");
+        const repositoryLink = document.createElement("a");
+        repositoryLink.href = deployment.repositoryUrl;
+        repositoryLink.target = "_blank";
+        repositoryLink.rel = "noopener noreferrer";
+        repositoryLink.textContent = deployment.repositoryUrl;
+        repositoryCell.appendChild(repositoryLink);
 
-            const row = document.createElement("tr");
+        const actionsCell = document.createElement("td");
+        actionsCell.className = "action-cell";
+        actionsCell.appendChild(makeButton("History", "history", deployment.id, "btn btn-sm btn-outline-primary"));
+        actionsCell.appendChild(makeButton("Logs", "logs", deployment.id, "btn btn-sm btn-outline-secondary"));
+        if (deployment.status === "RUNNING" || deployment.status === "BUILDING") {
+            actionsCell.appendChild(makeButton("Stop", "stop", deployment.id, "btn btn-sm btn-outline-danger"));
+        }
 
-            const values = [
-                event.id,
-                event.containerName,
-                event.eventType,
-                event.message,
-                getEventTime(event) !== null
-                    ? new Date(event.eventTime).toLocaleString()
-                    : "N/A"
-            ];
-
-            values.forEach((value, index) => {
-
-                const cell = document.createElement("td");
-
-                if (index === 2) {
-
-                    const badge = document.createElement("span");
-
-                    badge.classList.add("event-badge");
-
-                    if (event.eventType === "FAILURE") {
-                        badge.classList.add("event-failure");
-                    } else if (event.eventType === "RECOVERY") {
-                        badge.classList.add("event-recovery");
-                    } else {
-                        badge.classList.add("event-other");
-                    }
-
-                    badge.textContent = value ?? "Unknown";
-
-                    cell.appendChild(badge);
-
-                } else {
-
-                    cell.textContent = value ?? "";
-                }
-
-                row.appendChild(cell);
-            });
-
-            table.appendChild(row);
-        });
+        row.append(nameCell, statusCell, addressCell, repositoryCell, actionsCell);
+        table.appendChild(row);
+    }
 }
 
-// Load dashboard data.
-async function loadDashboard() {
+function renderEventFilter() {
+    const select = document.getElementById("eventDeploymentFilter");
+    const previous = select.value;
+    select.replaceChildren();
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "All applications";
+    select.appendChild(all);
 
-    if (dashboardLoading) return;
+    for (const deployment of deployments) {
+        const option = document.createElement("option");
+        option.value = String(deployment.id);
+        option.textContent = deployment.name;
+        select.appendChild(option);
+    }
+    if ([...select.options].some(option => option.value === previous)) select.value = previous;
+}
 
-    dashboardLoading = true;
+function renderEvents() {
+    const table = document.getElementById("eventTable");
+    table.replaceChildren();
+    const selectedId = document.getElementById("eventDeploymentFilter").value;
+    const filtered = recoveryEvents.filter(event => !selectedId || String(event.deploymentId) === selectedId);
 
-    try {
+    if (!filtered.length) {
+        const row = document.createElement("tr");
+        const cell = document.createElement("td");
+        cell.colSpan = 5;
+        cell.className = "text-center py-4 text-secondary";
+        cell.textContent = "No recovery events recorded for this selection.";
+        row.appendChild(cell);
+        table.appendChild(row);
+        return;
+    }
 
-        const response = await fetch(API_URL, {
-            cache: "no-store"
+    for (const event of [...filtered].sort((a, b) => (getEventTime(b) || 0) - (getEventTime(a) || 0))) {
+        const row = document.createElement("tr");
+        const values = [event.id, event.containerName, event.eventType, event.message,
+            getEventTime(event) === null ? "N/A" : new Date(event.eventTime).toLocaleString()];
+        values.forEach((value, index) => {
+            const cell = document.createElement("td");
+            if (index === 2) {
+                const badge = document.createElement("span");
+                badge.className = `event-badge event-${String(value).toLowerCase().replaceAll("_", "-")}`;
+                badge.textContent = value;
+                cell.appendChild(badge);
+            } else {
+                cell.textContent = value ?? "";
+            }
+            row.appendChild(cell);
         });
+        table.appendChild(row);
+    }
+}
 
-        if (!response.ok) {
-            throw new Error("Recovery history API returned an error.");
-        }
-
-        const events = await response.json();
-
-        if (!Array.isArray(events)) {
-            throw new Error("Invalid recovery history response.");
-        }
-
-        const stats = calculateRecoveryStats(events);
-
-        // Update dashboard cards.
-        document.getElementById("failureCount").textContent =
-            stats.failureCount;
-
-        document.getElementById("recoveryCount").textContent =
-            stats.recoveryCount;
-
-        displayRecoveryStats(stats);
-
-        // Update recovery history.
-        displayEvents(events);
-
-        document.getElementById("lastUpdated").textContent =
-            "Updated: " + new Date().toLocaleTimeString();
-
-        showAlert(
-            "Connected. Dashboard data updated.",
-            "success"
-        );
-
+async function loadDashboard() {
+    if (dashboardLoading) return;
+    if (!currentToken()) {
+        showAuth("login", "Your session expired. Please sign in again.", "info");
+        return;
+    }
+    dashboardLoading = true;
+    try {
+        const [deploymentData, eventData] = await Promise.all([
+            apiRequest("/deployments"),
+            apiRequest("/recovery-events")
+        ]);
+        deployments = Array.isArray(deploymentData) ? deploymentData : [];
+        recoveryEvents = Array.isArray(eventData) ? eventData : [];
+        setStats();
+        renderDeployments();
+        renderEventFilter();
+        renderEvents();
+        setAlert("dashboardAlert", "Dashboard updated.", "success");
     } catch (error) {
-
-        showAlert(
-            "Cannot load recovery history. Check Spring Boot on port 8080.",
-            "danger"
-        );
-
-        console.error("Recovery history error:", error);
-
+        setAlert("dashboardAlert", error.message || "Could not load dashboard data.", "danger");
     } finally {
-
         dashboardLoading = false;
     }
-
-    // Check application health.
-    try {
-
-        const response = await fetch(HEALTH_URL, {
-            cache: "no-store"
-        });
-
-        if (!response.ok) {
-            throw new Error("Application status API returned an error.");
-        }
-
-        const status = (await response.text()).trim();
-
-        const statusElement = document.getElementById("appStatus");
-
-        statusElement.textContent = status;
-
-        statusElement.classList.remove(
-            "status-healthy",
-            "status-unhealthy",
-            "status-unknown"
-        );
-
-        if (status.toLowerCase() === "healthy") {
-
-            statusElement.classList.add("status-healthy");
-
-        } else if (
-            status.toLowerCase() === "unhealthy" ||
-            status.toLowerCase() === "unreachable"
-        ) {
-
-            statusElement.classList.add("status-unhealthy");
-
-        } else {
-
-            statusElement.classList.add("status-unknown");
-        }
-
-    } catch (error) {
-
-        const statusElement = document.getElementById("appStatus");
-
-        statusElement.textContent = "Unknown";
-
-        statusElement.classList.remove(
-            "status-healthy",
-            "status-unhealthy"
-        );
-
-        statusElement.classList.add("status-unknown");
-
-        console.error("Application status error:", error);
-    }
 }
 
-// Simulate Docker container failure.
-async function simulateFailure() {
-
-    if (simulationRunning) return;
-
-    const confirmed = confirm(
-        "This will stop the self-healing-test Docker container temporarily. " +
-        "The monitor should restart it automatically. Continue?"
-    );
-
-    if (!confirmed) return;
-
-    simulationRunning = true;
-
-    const button = document.getElementById("simulateButton");
-
+async function handleLogin(event) {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button[type=submit]");
     button.disabled = true;
-    button.textContent = "Simulating...";
-
     try {
-
-        showAlert(
-            "Simulating failure. Waiting for recovery...",
-            "warning"
-        );
-
-        const response = await fetch(SIMULATION_URL, {
-            method: "POST"
-        });
-
-        const message = await response.text();
-
-        if (!response.ok) {
-            throw new Error(message || "Failure simulation failed.");
-        }
-
-        showAlert(
-            "Failure triggered. Waiting for automatic recovery...",
-            "warning"
-        );
-
-        // Wait for monitoring and automatic recovery.
-        await new Promise(resolve => setTimeout(resolve, 15000));
-
+        const result = await apiRequest("/auth/login", {
+            method: "POST",
+            body: JSON.stringify({
+                email: document.getElementById("loginEmail").value.trim(),
+                password: document.getElementById("loginPassword").value
+            })
+        }, false);
+        localStorage.setItem(TOKEN_KEY, result.token);
+        localStorage.setItem(TOKEN_EXPIRY_KEY, String(Date.now() + result.expiresInMillis));
+        localStorage.setItem(USER_KEY, JSON.stringify({ name: result.name, email: result.email }));
+        showDashboard();
         await loadDashboard();
-
     } catch (error) {
-
-        showAlert(
-            "Could not simulate failure: " + error.message,
-            "danger"
-        );
-
-        console.error("Simulation error:", error);
-
+        setAlert("authAlert", error.message || "Sign in failed.", "danger");
     } finally {
-
-        simulationRunning = false;
-
         button.disabled = false;
-        button.textContent = "Simulate Failure";
     }
 }
 
-// Initial dashboard loading.
-loadDashboard();
+async function handleRegistration(event) {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button[type=submit]");
+    button.disabled = true;
+    try {
+        const result = await apiRequest("/auth/register", {
+            method: "POST",
+            body: JSON.stringify({
+                name: document.getElementById("registerName").value.trim(),
+                email: document.getElementById("registerEmail").value.trim(),
+                password: document.getElementById("registerPassword").value
+            })
+        }, false);
+        document.getElementById("loginEmail").value = document.getElementById("registerEmail").value.trim();
+        document.getElementById("loginPassword").value = "";
+        document.getElementById("registerForm").reset();
+        showAuth("login", result.message || "Account created. Sign in to continue.", "success");
+    } catch (error) {
+        setAlert("authAlert", error.message || "Registration failed.", "danger");
+    } finally {
+        button.disabled = false;
+    }
+}
 
-// Refresh dashboard every 10 seconds.
-setInterval(loadDashboard, 10000);
+async function handleDeployment(event) {
+    event.preventDefault();
+    const button = document.getElementById("deployButton");
+    button.disabled = true;
+    button.textContent = "Building and deploying...";
+    setAlert("dashboardAlert", "Deployment started. A Docker build can take a few minutes.", "info");
+    try {
+        const result = await apiRequest("/deployments", {
+            method: "POST",
+            body: JSON.stringify({
+                name: document.getElementById("deployName").value.trim(),
+                repositoryUrl: document.getElementById("repositoryUrl").value.trim(),
+                buildContext: document.getElementById("buildContext").value.trim() || ".",
+                hostPort: Number(document.getElementById("hostPort").value),
+                containerPort: Number(document.getElementById("containerPort").value),
+                healthPath: document.getElementById("healthPath").value.trim() || "/health"
+            })
+        });
+        document.getElementById("deployForm").reset();
+        document.getElementById("buildContext").value = ".";
+        document.getElementById("hostPort").value = "8082";
+        document.getElementById("containerPort").value = "8081";
+        document.getElementById("healthPath").value = "/health";
+        setAlert("dashboardAlert", `${result.name} is running at ${result.url}`, "success");
+        await loadDashboard();
+    } catch (error) {
+        setAlert("dashboardAlert", error.message || "Deployment failed.", "danger");
+        await loadDashboard();
+    } finally {
+        button.disabled = false;
+        button.textContent = "Clone, build, and deploy";
+    }
+}
+
+async function handleDeploymentAction(event) {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const deployment = deployments.find(item => String(item.id) === button.dataset.id);
+    if (!deployment) return;
+
+    if (button.dataset.action === "history") {
+        document.getElementById("eventDeploymentFilter").value = String(deployment.id);
+        renderEvents();
+        document.querySelector("#eventTable").scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+    }
+
+    if (button.dataset.action === "logs") {
+        document.getElementById("logsTitle").textContent = `${deployment.name} deployment logs`;
+        document.getElementById("deploymentLogs").textContent = deployment.logs || "No logs recorded.";
+        document.getElementById("logsCard").hidden = false;
+        document.getElementById("logsCard").scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+    }
+
+    if (button.dataset.action === "stop") {
+        if (!window.confirm(`Stop ${deployment.name}? You can view its history afterward.`)) return;
+        button.disabled = true;
+        try {
+            await apiRequest(`/deployments/${deployment.id}`, { method: "DELETE" });
+            setAlert("dashboardAlert", `${deployment.name} was stopped.`, "success");
+            await loadDashboard();
+        } catch (error) {
+            setAlert("dashboardAlert", error.message || "Could not stop deployment.", "danger");
+            button.disabled = false;
+        }
+    }
+}
+
+document.getElementById("loginForm").addEventListener("submit", handleLogin);
+document.getElementById("registerForm").addEventListener("submit", handleRegistration);
+document.getElementById("deployForm").addEventListener("submit", handleDeployment);
+document.getElementById("deploymentTable").addEventListener("click", handleDeploymentAction);
+document.getElementById("eventDeploymentFilter").addEventListener("change", renderEvents);
+document.getElementById("refreshButton").addEventListener("click", loadDashboard);
+document.getElementById("closeLogsButton").addEventListener("click", () => {
+    document.getElementById("logsCard").hidden = true;
+});
+document.getElementById("logoutButton").addEventListener("click", () => {
+    clearSession();
+    showAuth("login", "You have signed out.", "info");
+});
+document.getElementById("authSwitchButton").addEventListener("click", () => {
+    const isLoginVisible = !document.getElementById("loginForm").hidden;
+    showAuth(isLoginVisible ? "register" : "login");
+});
+
+if (currentToken()) {
+    showDashboard();
+    loadDashboard();
+} else {
+    showAuth("login");
+}
+
+window.setInterval(loadDashboard, 10000);

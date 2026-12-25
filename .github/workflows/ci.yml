@@ -16,11 +16,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java 21
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
           cache: maven
 
       - name: Make Maven wrapper executable
@@ -49,3 +49,12 @@ jobs:
           context: ./applications/test-app
           push: true
           tags: sushil1321/self-healing-cloud-infrastructure:latest
+
+      - name: Build and push backend image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./platform/backend
+          file: ./platform/backend/Dockerfile
+          push: true
+          tags: sushil1321/self-healing-backend:latest

@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Small EC2 host for the self-healing dashboard and its MySQL database.
+
+Parameters:
+  AdminEmail:
+    Type: String
+    Description: Email of the existing dashboard account allowed to deploy applications.
+    AllowedPattern: '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+    ConstraintDescription: Enter a valid email address.
+  AdminCidr:
+    Type: String
+    Description: Your public IPv4 address followed by /32, for example 203.0.113.10/32.
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/32$'
+    ConstraintDescription: Enter one public IPv4 address in /32 CIDR format.
+  InstanceType:
+    Type: String
+    Description: Select only a type eligible for your current AWS Free plan or credits.
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+  BackendImage:
+    Type: String
+    Default: sushil1321/self-healing-backend:latest
+    Description: Public Docker Hub image pushed by the GitHub Actions workflow.
+
+Resources:
+  ProjectVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: self-healing-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref ProjectVpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProjectVpc
+      CidrBlock: 10.42.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: self-healing-public-subnet
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ProjectVpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Restrict the dashboard and deployed application ports to the admin IP.
+      VpcId: !Ref ProjectVpc
+      SecurityGroupIngress:
+        - Description: Dashboard and API
+          IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AdminCidr
+        - Description: Deployed application ports
+          IpProtocol: tcp
+          FromPort: 8082
+          ToPort: 8099
+          CidrIp: !Ref AdminCidr
+      Tags:
+        - Key: Name
+          Value: self-healing-admin-only
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  BackendInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - PublicRoute
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: '0'
+          SubnetId: !Ref PublicSubnet
+          GroupSet:
+            - !Ref InstanceSecurityGroup
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            set -euo pipefail
+            dnf install -y docker git curl
+            systemctl enable --now docker
+            git clone --depth 1 --branch main https://github.com/Sushil1321/Self-healing-cloud-infrastructure.git /opt/self-healing-infrastructure
+
+            TOKEN=$(curl -fsSL -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600')
+            PUBLIC_IP=$(curl -fsSL -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)
+            MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24)
+            MYSQL_PASSWORD=$(openssl rand -hex 24)
+            JWT_SECRET=$(openssl rand -hex 32)
+
+            cat > /etc/self-healing-infrastructure.env <<EOF
+            BACKEND_IMAGE=${BackendImage}
+            MYSQL_ROOT_PASSWORD=$MYSQL_ROOT_PASSWORD
+            MYSQL_PASSWORD=$MYSQL_PASSWORD
+            JWT_SECRET=$JWT_SECRET
+            APP_DEPLOY_ALLOWED_EMAILS=${AdminEmail}
+            APP_DEPLOY_PUBLIC_BASE_URL=http://$PUBLIC_IP
+            EOF
+            chmod 600 /etc/self-healing-infrastructure.env
+
+            bash /opt/self-healing-infrastructure/deploy/aws/start.sh
+      Tags:
+        - Key: Name
+          Value: self-healing-backend
+        - Key: Project
+          Value: self-healing-cloud-infrastructure
+
+Outputs:
+  InstanceId:
+    Description: EC2 instance ID; connect with Systems Manager Session Manager.
+    Value: !Ref BackendInstance
+  PublicIPv4:
+    Description: Public IPv4 address.
+    Value: !GetAtt BackendInstance.PublicIp
+  DashboardURL:
+    Description: Open this URL from the public IP entered as AdminCidr.
+    Value: !Sub 'http://${BackendInstance.PublicIp}:8080'

@@ -20,6 +20,8 @@ public class RecoveryEvent {
     private String eventType;
     private String message;
     private LocalDateTime eventTime;
+    private Long deploymentId;
+    private String ownerEmail;
 
     public RecoveryEvent() {
     }
@@ -29,10 +31,22 @@ public class RecoveryEvent {
             String eventType,
             String message,
             LocalDateTime eventTime) {
+        this(containerName, eventType, message, eventTime, null, null);
+    }
+
+    public RecoveryEvent(
+            String containerName,
+            String eventType,
+            String message,
+            LocalDateTime eventTime,
+            Long deploymentId,
+            String ownerEmail) {
         this.containerName = containerName;
         this.eventType = eventType;
         this.message = message;
         this.eventTime = eventTime;
+        this.deploymentId = deploymentId;
+        this.ownerEmail = ownerEmail;
     }
 
     public Long getId() {
@@ -53,5 +67,9 @@ public class RecoveryEvent {
 
     public LocalDateTime getEventTime() {
         return eventTime;
+    }
+
+    public Long getDeploymentId() {
+        return deploymentId;
     }
 }

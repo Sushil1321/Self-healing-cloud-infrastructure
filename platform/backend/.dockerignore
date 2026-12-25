@@ -1,0 +1,7 @@
+src/
+.mvn/
+mvnw
+mvnw.cmd
+HELP.md
+target/*.original
+target/test-classes/
